@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from satchel import wow
 from satchel.download import Release, entry_id
 from satchel.log import folders as _names, log
-from satchel.store import Entry, SatchelError, Store
+from satchel.store import Entry, Progress, SatchelError, Store
 
 
 @dataclass
@@ -43,8 +43,9 @@ def _normal(version: str) -> str:
     return re.sub(r"^v(?=\d)", "", version.strip().lower())
 
 
-def scan(store: Store, clients: dict) -> Scan:
-    """Checks every unmanaged folder. Network lookups are cached per source."""
+def scan(store: Store, clients: dict, progress: Progress | None = None) -> Scan:
+    """Checks every unmanaged folder. Network lookups are cached per source. `progress`, if
+    given, is called with (done, total) after each folder."""
     unmanaged = [row.folders[0] for row in store.rows() if not row.managed]
     managed_ids = set(store.entries())
     infos = {folder: wow.read_folder(store.addons_dir / folder, store.install.interface) for folder in unmanaged}
@@ -52,7 +53,9 @@ def scan(store: Store, clients: dict) -> Scan:
     lookups: dict[tuple[str, str], Release | None] = {}
     groups: dict[tuple[str, str], list[wow.FolderInfo]] = {}
     result = Scan()
-    for folder in unmanaged:
+    for number, folder in enumerate(unmanaged, 1):
+        if progress is not None:
+            progress(number - 1, len(unmanaged))
         info = infos[folder]
         chosen = None
         for source, repo in info.links:
@@ -72,6 +75,9 @@ def scan(store: Store, clients: dict) -> Scan:
             result.unmatched.append(folder)
         else:
             groups.setdefault(chosen, []).append(info)
+
+    if progress is not None and unmanaged:
+        progress(len(unmanaged), len(unmanaged))
 
     for key, members in groups.items():
         release = lookups[key]
