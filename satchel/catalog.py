@@ -94,6 +94,8 @@ CATALOG = (
     CatalogItem("ThreatClassic2", COMBAT, "github", "dfherr/ThreatClassic2", "Threat meter"),
     CatalogItem("Skada", COMBAT, "github", "zarnivoop/skada", "Damage meter"),
     CatalogItem("HealBot", COMBAT, "github", "davidmarshall15/Healbot", "Click-to-heal frames"),
+    CatalogItem("Clique", COMBAT, "wowinterface", "5108", "Mouseover and click-cast healing on any unit frame"),
+    CatalogItem("Capping", COMBAT, "github", "BigWigsMods/Capping", "Battleground timers"),
     CatalogItem("Grid2", COMBAT, "github", "michaelnpsp/Grid2", "Raid frames"),
     CatalogItem("MaxDps", COMBAT, "github", "kaminaris/MaxDps", "Rotation helper"),
     CatalogItem("GSE", COMBAT, "github", "TimothyLuke/GSE-Advanced-Macro-Compiler", "Macro sequencer"),
