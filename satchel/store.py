@@ -18,6 +18,7 @@ import uuid
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Callable
 
 from satchel import wow
 from satchel import log as activity
@@ -26,6 +27,9 @@ from satchel.log import folders as _names, log
 MAX_ENTRIES = 100_000
 MAX_UNPACKED_BYTES = 2 * 1024**3
 BACKUPS_TO_KEEP = 10
+
+# Called with (done, total) as long work moves along, so the window can show a progress bar.
+Progress = Callable[[int, int], None]
 
 _RESERVED_NAMES = {"con", "prn", "aux", "nul"} | {
     f"{device}{n}" for device in ("com", "lpt") for n in range(1, 10)
@@ -100,7 +104,8 @@ def inspect_zip(zip_path: Path, client_interface: int) -> dict[str, wow.FolderIn
                     continue
                 folder = tocs.setdefault(parts[0], {})
                 if len(parts) == 2 and wow.toc_suffix(parts[0], parts[1]) is not None:
-                    folder[parts[1]] = archive.read(info)
+                    with archive.open(info) as toc:
+                        folder[parts[1]] = wow.read_toc_head(toc.read)
     except zipfile.BadZipFile as exc:
         raise SatchelError(f"{zip_path.name} is not a valid ZIP file.") from exc
 
@@ -199,19 +204,21 @@ def _aces(path: Path) -> list[tuple[str, str]] | None:
     return aces
 
 
-def locked_folders(directory: Path) -> list[Path]:
+def locked_folders(directory: Path, progress: Progress | None = None) -> list[Path]:
     """Folders in `directory` missing someone `directory` passes access down to, such as
     Users, so the game may not be able to read them (Windows only)."""
     parent = _aces(directory)
     if not parent:
         return []
     handed_down = {who for who, flags in parent if "(OI)" in flags or "(CI)" in flags}
+    folders = [path for path in sorted(directory.iterdir()) if path.is_dir()]
     locked = []
-    for path in sorted(directory.iterdir()):
-        if path.is_dir():
-            aces = _aces(path)
-            if aces is not None and handed_down - {who for who, _flags in aces}:
-                locked.append(path)
+    for number, path in enumerate(folders, 1):
+        aces = _aces(path)
+        if aces is not None and handed_down - {who for who, _flags in aces}:
+            locked.append(path)
+        if progress is not None:
+            progress(number, len(folders))
     return locked
 
 
@@ -372,10 +379,10 @@ class Store:
             shutil.rmtree(old, ignore_errors=True)
             log.info("Deleted old backup %s", old.name)
 
-    def repair_permissions(self) -> list[str]:
+    def repair_permissions(self, progress: Progress | None = None) -> list[str]:
         """Gives folders in AddOns that the game can't read their normal permissions back.
         Returns their names."""
-        locked = locked_folders(self.addons_dir)
+        locked = locked_folders(self.addons_dir, progress)
         if locked:
             inherit_permissions(locked)
             log.info("Reset permissions on %s so the game can read them", _names(path.name for path in locked))
@@ -499,17 +506,29 @@ class Store:
 
     # List ---------------------------------------------------------------------
 
-    def rows(self) -> list[Row]:
+    def rows(self, progress: Progress | None = None) -> list[Row]:
+        """One row per managed addon and per folder Satchel doesn't manage. `progress`, if
+        given, is called with (done, total) as folders are read."""
         entries = self.entries()
         on_disk = {
             path.name: path
             for path in self.addons_dir.iterdir()
             if path.is_dir() and not path.name.lower().startswith("blizzard_")
         }
+        total = len(on_disk) + sum(entry.uninstalled for entry in entries.values())
+        done = 0
+
+        def step() -> None:
+            nonlocal done
+            done += 1
+            if progress is not None:
+                progress(min(done, total), total)
+
         rows = []
         claimed = set()
         for entry in entries.values():
             if entry.uninstalled:
+                step()
                 # Its folder names aren't claimed: a same-named folder in AddOns is another copy.
                 shelf = self.shelf(entry.id)
                 kept = all((shelf / folder).is_dir() for folder in entry.folders)
@@ -522,6 +541,7 @@ class Store:
                 claimed.add(folder)
                 if folder in on_disk:
                     infos.append(wow.read_folder(on_disk[folder], self.install.interface))
+                    step()
                 else:
                     missing = True
             rows.append(
@@ -539,6 +559,7 @@ class Store:
         for folder, path in on_disk.items():
             if folder not in claimed:
                 info = wow.read_folder(path, self.install.interface)
+                step()
                 rows.append(
                     Row(f"folder:{folder}", info.title, info.version, "manual", info.status, (folder,), False)
                 )

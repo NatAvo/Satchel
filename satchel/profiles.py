@@ -19,7 +19,7 @@ from pathlib import Path
 
 from satchel import wow
 from satchel.log import folders as _names, log
-from satchel.store import Entry, SatchelError, Store, _slug, make_work_dir
+from satchel.store import Entry, Progress, SatchelError, Store, _slug, make_work_dir
 
 PROFILE_FILE = "profile.json"
 MAX_NAME = 60
@@ -91,8 +91,9 @@ class Profiles:
 
     # Saving -------------------------------------------------------------------
 
-    def save(self, name: str) -> Profile:
-        """Saves the current AddOns as `name`, replacing a profile with that name."""
+    def save(self, name: str, progress: Progress | None = None) -> Profile:
+        """Saves the current AddOns as `name`, replacing a profile with that name. `progress`,
+        if given, is called with (done, total) as folders are copied."""
         name = " ".join(name.split())
         if not name:
             raise SatchelError("Give the profile a name.")
@@ -110,8 +111,10 @@ class Profiles:
         staging = make_work_dir(self.dir, "saving-")
         try:
             try:
-                for folder in folders:
+                for number, folder in enumerate(folders, 1):
                     shutil.copytree(self.store.addons_dir / folder, staging / "addons" / folder)
+                    if progress is not None:
+                        progress(number, len(folders))
             except OSError as exc:
                 raise SatchelError(f"Could not copy the addons into the profile: {exc}") from exc
             payload = {
@@ -178,9 +181,10 @@ class Profiles:
             for addon_id, (entry, folders) in groups.items()
         }
 
-    def restore(self, profile: Profile) -> RestorePlan:
+    def restore(self, profile: Profile, progress: Progress | None = None) -> RestorePlan:
         """Puts AddOns back to the profile. Addons the profile doesn't have are uninstalled
-        (kept, and still listed), so switching back and forth loses nothing."""
+        (kept, and still listed), so switching back and forth loses nothing. `progress`, if
+        given, is called with (done, total) as the profile's folders are copied out."""
         plan = self.plan(profile)
         if not plan.changes:
             log.info('Restoring profile "%s": nothing to change', profile.name)
@@ -210,8 +214,10 @@ class Profiles:
         moved: list[tuple[list[str], Path]] = []
         try:
             try:
-                for folder in plan.add:
+                for number, folder in enumerate(plan.add, 1):
                     shutil.copytree(source / folder, staging / folder)
+                    if progress is not None:
+                        progress(number, len(plan.add))
             except OSError as exc:
                 raise SatchelError(f'Could not read the profile "{profile.name}", so nothing was changed: {exc}') from exc
             try:

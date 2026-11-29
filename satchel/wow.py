@@ -20,6 +20,26 @@ STATUS_UNKNOWN = "unknown"
 _HEADER = re.compile(r"^##\s*([^:]+?)\s*:\s*(.*?)\s*$", re.MULTILINE)
 _UI_ESCAPES = re.compile(r"\|c[0-9a-fA-F]{8}|\|r|\|T.*?\|t|\|A.*?\|a")
 
+# The headers Satchel reads (Interface, Title, Version, links, load rules) sit at the top of
+# a TOC. Some addons append data after them: QuestieDB's baked builds store their whole
+# database as ## lines, about 130,000 of them and tens of megabytes per TOC. Reading only the
+# start keeps the list quick; nothing real is anywhere near this far down.
+TOC_HEAD_BYTES = 256 * 1024
+
+
+def toc_head(data: bytes) -> bytes:
+    """The start of a TOC, at most TOC_HEAD_BYTES, ending on a whole line."""
+    if len(data) <= TOC_HEAD_BYTES:
+        return data
+    head = data[:TOC_HEAD_BYTES]
+    cut = head.rfind(b"\n")
+    return head[:cut + 1] if cut >= 0 else head
+
+
+def read_toc_head(read) -> bytes:
+    """Reads only as much of a TOC as toc_head keeps; `read(n)` is a file's read method."""
+    return toc_head(read(TOC_HEAD_BYTES + 1))
+
 
 @dataclass(frozen=True)
 class Install:
@@ -147,7 +167,7 @@ def classify_folder(folder: str, tocs: dict[str, bytes], client_interface: int) 
     for filename, data in tocs.items():
         suffix = toc_suffix(folder, filename)
         if suffix is not None:
-            text = data.decode("utf-8-sig", "replace")
+            text = toc_head(data).decode("utf-8-sig", "replace")
             parsed[suffix] = {k.lower(): v for k, v in _HEADER.findall(text)}
 
     forever = next((parsed[s] for s in parsed if s in FOREVER_SUFFIXES), None)
@@ -187,9 +207,11 @@ def loads_on_forever(path: Path) -> bool:
         if suffix is None:
             continue
         try:
-            tocs[suffix] = {k.lower(): v for k, v in _HEADER.findall(toc.read_text("utf-8-sig", "replace"))}
+            with toc.open("rb") as file:
+                text = read_toc_head(file.read).decode("utf-8-sig", "replace")
         except OSError:
             continue
+        tocs[suffix] = {k.lower(): v for k, v in _HEADER.findall(text)}
     headers = next((tocs[s] for s in tocs if s in FOREVER_SUFFIXES), None)
     if headers is None:
         headers = tocs.get("")
@@ -208,7 +230,8 @@ def read_folder(path: Path, client_interface: int) -> FolderInfo:
     tocs = {}
     for toc in path.glob("*.toc"):
         try:
-            tocs[toc.name] = toc.read_bytes()
+            with toc.open("rb") as file:
+                tocs[toc.name] = read_toc_head(file.read)
         except OSError:
             continue
     return classify_folder(path.name, tocs, client_interface)

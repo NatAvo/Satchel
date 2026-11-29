@@ -18,7 +18,7 @@ from satchel.catalog import CatalogItem, by_category, verified_ids
 from satchel.download import Release, entry_id, install_release, page_url
 from satchel.github import GitHub, parse_repo
 from satchel.profiles import Profile, Profiles
-from satchel.store import NotMarkedForForever, Row, SatchelError, Store, import_local_zip
+from satchel.store import NotMarkedForForever, Progress, Row, SatchelError, Store, import_local_zip
 from satchel.wowinterface import WoWInterface, parse_id
 
 log = activity.log
@@ -49,6 +49,8 @@ AUTO_UPDATE_START_MS = 3 * 1000  # First check after opening, once the window ha
 AUTO_UPDATE_GAME_POLL_MS = 30 * 1000
 SELF_UPDATE_START_MS = 1000  # Checked once per launch.
 SELF_UPDATE_BUSY_RETRY_MS = 5 * 1000
+POLL_MS = 50  # How often the window picks up results and progress from the background thread.
+PROGRESS_LENGTH = 220
 
 
 def status_text(row: Row, updates: dict, update_errors: dict) -> str:
@@ -97,17 +99,20 @@ def save_path(path: Path) -> None:
     save_config(forever_dir=str(path))
 
 
-def find_updates(store: Store, clients: dict) -> tuple[dict[str, Release], dict[str, str]]:
+def find_updates(store: Store, clients: dict, progress: Progress | None = None) -> tuple[dict[str, Release], dict[str, str]]:
     """Asks each source for the latest release of every installed GitHub or WoWInterface addon."""
     updates, errors = {}, {}
-    for entry in store.entries().values():
-        if entry.source not in UPDATABLE_SOURCES or entry.uninstalled:
-            continue
+    checkable = [entry for entry in store.entries().values()
+                 if entry.source in UPDATABLE_SOURCES and not entry.uninstalled]
+    for number, entry in enumerate(checkable, 1):
         try:
             release = clients[entry.source].latest(entry.repo)
         except SatchelError as exc:
             errors[entry.id] = f"{entry.name}: {exc}"
             continue
+        finally:
+            if progress is not None:
+                progress(number, len(checkable))
         if release.tag != entry.version:
             updates[entry.id] = release
     return updates, errors
@@ -123,17 +128,20 @@ def still_pending(store: Store, updates: dict[str, Release]) -> dict[str, Releas
     }
 
 
-def apply_updates(store: Store, pending: dict[str, Release]) -> tuple[list[str], dict[str, str]]:
+def apply_updates(store: Store, pending: dict[str, Release],
+                  progress: Progress | None = None) -> tuple[list[str], dict[str, str]]:
     """Installs each pending release, returning the IDs that finished and the errors for the rest."""
     finished, failures = [], {}
     # Only addons the user already accepted as unmarked may stay unmarked.
     unmarked = {row.id for row in store.rows() if row.status == wow.STATUS_UNKNOWN}
-    for addon_id, release in pending.items():
+    for number, (addon_id, release) in enumerate(pending.items(), 1):
         try:
             install_release(store, release, allow_unverified=addon_id in unmarked)
             finished.append(addon_id)
         except SatchelError as exc:
             failures[addon_id] = str(exc)
+        if progress is not None:
+            progress(number, len(pending))
     return finished, failures
 
 
@@ -146,8 +154,13 @@ class App(ttk.Frame):
         self.updates: dict[str, Release] = {}
         self.update_errors: dict[str, str] = {}
         self.rows: dict[str, Row] = {}
+        # All slow work runs on one background thread, one job at a time and in the order
+        # it was asked for, so the window never waits on the disk or the network and two
+        # jobs never change AddOns at once. Results come back through `results`.
+        self.jobs: queue.Queue = queue.Queue()
         self.results: queue.Queue = queue.Queue()
-        self.busy = False
+        self.pending = 0  # jobs asked for and not finished yet
+        self.game_running = False  # as of the last job that looked
         self.auto_update = tk.BooleanVar(value=load_config().get("auto_update") is True)
         activity.auto_update = self.auto_update.get()
         self._auto_job: str | None = None
@@ -157,7 +170,8 @@ class App(ttk.Frame):
         root.minsize(970, 400)  # Wide enough for the whole row of buttons.
         self.pack(fill="both", expand=True)
         self._build()
-        self.root.after(100, self._poll)
+        threading.Thread(target=self._worker, name="satchel-worker", daemon=True).start()
+        self.root.after(POLL_MS, self._poll)
         self._open_install(forever_dir)
         if self.auto_update.get():
             self._schedule_auto_update(AUTO_UPDATE_START_MS)
@@ -232,38 +246,54 @@ class App(ttk.Frame):
         self.tree.bind("<Shift-F10>", self._show_menu_for_focus)
         self.tree.bind("<App>", self._show_menu_for_focus)
 
-        self.status_label = ttk.Label(self, text="", wraplength=880, justify="left")
-        self.status_label.pack(fill="x", pady=(8, 0))
+        # The status line says what Satchel is doing; while it works, a progress bar sits to its right.
+        status_bar = ttk.Frame(self)
+        status_bar.pack(fill="x", pady=(8, 0))
+        self.status_label = ttk.Label(status_bar, text="", justify="left", anchor="w")
+        self.status_label.pack(side="left", fill="x", expand=True)
+        # Wrap the text at whatever width is left beside the progress bar.
+        self.status_label.bind("<Configure>", lambda event: self.status_label.configure(wraplength=max(event.width, 200)))
+        self.progress = ttk.Progressbar(status_bar, mode="indeterminate", length=PROGRESS_LENGTH)
+        self._progress_shown = False
 
     # Install selection --------------------------------------------------------
 
     def _open_install(self, forced: Path | None) -> None:
-        candidates: list[Path] = [forced] if forced else []
         saved = load_saved_path()
-        if not forced and saved:
-            candidates.append(Path(saved))
-        if not forced:
-            candidates.extend(wow.find_installs())
-        for candidate in candidates:
-            try:
-                self._use_install(candidate)
-                return
-            except (ValueError, OSError):
-                continue
-        self.install_label.configure(text="World of Warcraft: Forever was not found.")
-        self.status_label.configure(text="Choose your _forever_ folder to get started.")
-        self._sync_buttons()
 
-    def _use_install(self, path: Path, remember: bool = False) -> None:
-        install = wow.read_install(path)
+        def work():
+            # Logged here, not before the window opens: looking for the game takes a moment.
+            log.info("Satchel %s started%s", __version__, " (the game is running)" if wow.is_game_running() else "")
+            candidates: list[Path] = [forced] if forced else []
+            if not forced and saved:
+                candidates.append(Path(saved))
+            if not forced:
+                candidates.extend(wow.find_installs())
+            for candidate in candidates:
+                try:
+                    return wow.read_install(candidate)
+                except (ValueError, OSError):
+                    continue
+            return None
+
+        def done(install, error):
+            if install is None:
+                self.install_label.configure(text="World of Warcraft: Forever was not found.")
+                self.status_label.configure(text="Choose your _forever_ folder to get started.")
+                return
+            self._use_install(install)
+
+        self._run("Looking for World of Warcraft: Forever…", work, done, log_label=False)
+
+    def _use_install(self, install: wow.Install, remember: Path | None = None) -> None:
         self.store = Store(install)
         self.updates.clear()
         self.update_errors.clear()
         self.install_label.configure(
             text=f"Client {install.version}  •  Interface {install.interface}  •  {install.path}"
         )
-        if remember:
-            save_path(path)
+        if remember is not None:
+            save_path(remember)
         log.info("Using %s (client %s, interface %s)", install.path, install.version, install.interface)
         self.refresh()
         self._repair_permissions()
@@ -279,31 +309,51 @@ class App(ttk.Frame):
                 return
             message = (f"Fixed the permissions on {', '.join(fixed)}, which the game couldn't read, "
                        "so it left them out of its addon list.")
-            if wow.is_game_running():
+            if self.game_running:
                 message += " Restart the game to load them."
             self.refresh(message)
 
-        self._run("Checking addon folders…", store.repair_permissions, done)
+        self._run("Checking addon folders…", lambda: store.repair_permissions(self._report), done, check_game=True)
 
     def choose_folder(self) -> None:
         chosen = filedialog.askdirectory(title="Choose your _forever_ folder")
         if not chosen:
             return
-        try:
-            self._use_install(Path(chosen), remember=True)
-        except (ValueError, OSError) as exc:
-            messagebox.showerror("Satchel", str(exc))
+        path = Path(chosen)
+
+        def done(install, error):
+            if isinstance(error, (ValueError, OSError)):
+                messagebox.showerror("Satchel", str(error))
+                self._say()
+            elif error:
+                self._show_error(error)
+            else:
+                self._use_install(install, remember=path)
+
+        self._run("Opening the folder…", lambda: wow.read_install(path), done)
 
     # List ---------------------------------------------------------------------
 
-    def refresh(self, message: str | None = None) -> None:
+    def refresh(self, message: str | None = None, then=None) -> None:
+        """Rereads AddOns in the background, then redraws the list and shows `message` (or a
+        summary). `then`, if given, runs once the list is up to date."""
         if self.store is None:
             return
-        try:
-            rows = self.store.rows()
-        except (SatchelError, OSError) as exc:
-            messagebox.showerror("Satchel", str(exc))
-            return
+        store = self.store
+
+        def done(rows, error):
+            if store is not self.store:
+                return  # another folder was opened meanwhile; its own refresh follows
+            if error:
+                messagebox.showerror("Satchel", str(error))
+                return
+            self._show_rows(rows, message)
+            if then is not None:
+                then()
+
+        self._run("Reading AddOns…", lambda: store.rows(self._report), done, log_label=False)
+
+    def _show_rows(self, rows: list[Row], message: str | None) -> None:
         selected = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
         self.rows = {row.id: row for row in rows}
@@ -318,17 +368,24 @@ class App(ttk.Frame):
                         SOURCE_TEXT[row.source]),
             )
         self.tree.selection_set([iid for iid in selected if iid in self.rows])
-        if message is None:
-            count = sum(_installed(row) for row in rows)
-            message = (f"{count} addon{'' if count == 1 else 's'} installed. "
-                       "Right-click an addon to open its page, uninstall it or remove it.")
-            if not rows:
-                message = "No addons yet. Open Recommended to pick some, or add one yourself."
-        self.status_label.configure(text=message)
-        self._sync_buttons()
+        self._say(message)
+
+    def _summary(self) -> str:
+        """The status line when nothing is going on, from the list as last read."""
+        if self.store is None:
+            return "Choose your _forever_ folder to get started."
+        if not self.rows:
+            return "No addons yet. Open Recommended to pick some, or add one yourself."
+        count = sum(_installed(row) for row in self.rows.values())
+        return (f"{count} addon{'' if count == 1 else 's'} installed. "
+                "Right-click an addon to open its page, uninstall it or remove it.")
 
     def _status_for(self, row: Row) -> str:
         return status_text(row, self.updates, self.update_errors)
+
+    @property
+    def busy(self) -> bool:
+        return self.pending > 0
 
     def _sync_buttons(self) -> None:
         ready = self.store is not None and not self.busy
@@ -400,34 +457,81 @@ class App(ttk.Frame):
 
     # Background work ----------------------------------------------------------
 
-    def _run(self, label: str, work, done) -> None:
-        log.info("%s", label.rstrip("…"))
-        self.busy = True
-        self.status_label.configure(text=label)
+    def _run(self, label: str, work, done, check_game: bool = False, log_label: bool = True) -> None:
+        """Queues `work` for the background thread; `done(value, error)` then runs in the window.
+        `label` shows in the status line while the job runs. `check_game`: also look whether the
+        game is running (a slow process listing) and keep it in `game_running` for `done`."""
+        if log_label:
+            log.info("%s", label.rstrip("…"))
+        self.pending += 1
         self._sync_buttons()
+        self.jobs.put((label, work, done, check_game))
 
-        def target():
+    def _worker(self) -> None:
+        while True:
+            label, work, done, check_game = self.jobs.get()
+            self.results.put(("start", label))
             try:
-                self.results.put((done, work(), None))
+                value, error = work(), None
             except Exception as exc:  # Reported to the user on the UI thread.
                 if isinstance(exc, SatchelError):
                     log.warning("%s failed: %s", label.rstrip("…"), exc)
                 else:
                     log.exception("%s failed", label.rstrip("…"))
-                self.results.put((done, None, exc))
+                value, error = None, exc
+            game = wow.is_game_running() if check_game else None
+            self.results.put(("done", done, value, error, game))
 
-        threading.Thread(target=target, daemon=True).start()
+    def _report(self, done: int, total: int) -> None:
+        """Progress from the running job (called on the background thread)."""
+        self.results.put(("progress", done, total))
 
     def _poll(self) -> None:
         try:
             while True:
-                done, value, error = self.results.get_nowait()
-                self.busy = False
-                done(value, error)
-                self._sync_buttons()
+                message = self.results.get_nowait()
+                if message[0] == "start":
+                    self.status_label.configure(text=message[1])
+                    self._show_progress()
+                elif message[0] == "progress":
+                    self._set_progress(*message[1:])
+                else:
+                    _kind, done, value, error, game = message
+                    self.pending -= 1
+                    if game is not None:
+                        self.game_running = game
+                    try:
+                        done(value, error)
+                    finally:
+                        if not self.busy:
+                            self._hide_progress()
+                        self._sync_buttons()
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        self.root.after(POLL_MS, self._poll)
+
+    def _show_progress(self) -> None:
+        """A moving bar for the job that just started, until it reports how far along it is."""
+        self.progress.stop()
+        self.progress.configure(mode="indeterminate", value=0)
+        if not self._progress_shown:
+            self.progress.pack(side="right", padx=(12, 0), before=self.status_label)
+            self._progress_shown = True
+        self.progress.start(15)
+
+    def _set_progress(self, done: int, total: int) -> None:
+        if total <= 0:
+            return
+        if str(self.progress.cget("mode")) != "determinate":
+            self.progress.stop()
+            self.progress.configure(mode="determinate")
+        self.progress.configure(maximum=total, value=min(done, total))
+
+    def _hide_progress(self) -> None:
+        self.progress.stop()
+        if self._progress_shown:
+            self.progress.pack_forget()
+            self._progress_shown = False
 
     def _show_error(self, error: Exception) -> None:
         self.refresh()
@@ -435,7 +539,9 @@ class App(ttk.Frame):
         messagebox.showerror("Satchel", text)
 
     def _finished_message(self, text: str) -> str:
-        if wow.is_game_running():
+        """`text`, plus a reminder to reload when the game is running. Jobs whose `done` uses
+        this pass check_game=True, so `game_running` is fresh."""
+        if self.game_running:
             return f"{text} The game is running, so type /reload in game to load the change."
         return text
 
@@ -606,13 +712,15 @@ class App(ttk.Frame):
             if error:
                 self._show_error(error)
                 return
-            self.refresh()
+            self.refresh(then=lambda: offer(result))
+
+        def offer(result: discover.Scan) -> None:
             total = len(self.rows)
             rescanned = f"Rescanned AddOns: {total} addon{'' if total == 1 else 's'}."
             if not result.found:
                 detail = (" No unmanaged addon names a GitHub or WoWInterface release Satchel can use."
                           if result.unmatched else " Satchel already manages everything in AddOns.")
-                self.refresh(rescanned + detail)
+                self.status_label.configure(text=rescanned + detail)
                 return
             lines = []
             for found in result.found[:12]:
@@ -627,23 +735,40 @@ class App(ttk.Frame):
                 "Manage them? Nothing is downloaded or moved; Satchel starts tracking them so it can update them."
             )
             if not messagebox.askyesno("Satchel", prompt):
-                self.refresh(rescanned)
+                self.status_label.configure(text=rescanned)
                 return
+            self._adopt(result.found)
+
+        self._run("Looking through AddOns…", lambda: discover.scan(store, clients, self._report), done)
+
+    def _adopt(self, found_list: list[discover.Discovery]) -> None:
+        store = self.store
+
+        def work():
             adopted, failures = [], []
-            for found in result.found:
+            for number, found in enumerate(found_list, 1):
                 try:
                     discover.adopt(store, found)
-                    adopted.append(found.name)
-                    if not found.up_to_date:
-                        self.updates[found.id] = found.release
+                    adopted.append(found)
                 except (SatchelError, OSError) as exc:
                     failures.append(f"{found.name}: {exc}")
+                self._report(number, len(found_list))
+            return adopted, failures
+
+        def done(result, error):
+            if error:
+                self._show_error(error)
+                return
+            adopted, failures = result
+            for found in adopted:
+                if not found.up_to_date:
+                    self.updates[found.id] = found.release
             message = f"Satchel now manages {len(adopted)} more addon{'' if len(adopted) == 1 else 's'}."
             if failures:
                 message += " Not added: " + "; ".join(failures)
             self.refresh(message)
 
-        self._run("Looking through AddOns…", lambda: discover.scan(store, clients), done)
+        self._run(f"Adding {len(found_list)} addon{'' if len(found_list) == 1 else 's'} to Satchel…", work, done)
 
     # Profiles -------------------------------------------------------------------
 
@@ -678,15 +803,27 @@ class App(ttk.Frame):
 
         listed: dict[str, Profile] = {}
 
+        def open_still() -> bool:
+            return bool(window.winfo_exists())
+
         def load() -> None:
-            tree.delete(*tree.get_children())
-            listed.clear()
-            for profile in profiles.list():
-                iid = str(profile.path)
-                listed[iid] = profile
-                saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(profile.created))
-                tree.insert("", "end", iid=iid, text=profile.name, values=(profile.addon_count, saved))
-            sync()
+            def done(found, error):
+                if not open_still():
+                    return
+                if error:
+                    messagebox.showerror("Satchel", str(error), parent=window)
+                    found = []
+                tree.delete(*tree.get_children())
+                listed.clear()
+                for profile in found:
+                    iid = str(profile.path)
+                    listed[iid] = profile
+                    saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(profile.created))
+                    tree.insert("", "end", iid=iid, text=profile.name, values=(profile.addon_count, saved))
+                sync()
+                self._say()
+
+            self._run("Reading profiles…", profiles.list, done, log_label=False)
 
         def selected() -> Profile | None:
             selection = tree.selection()
@@ -711,33 +848,45 @@ class App(ttk.Frame):
             profile = selected()
             if profile is None:
                 return
-            try:
-                plan = profiles.plan(profile)
-            except (SatchelError, OSError) as exc:
-                messagebox.showerror("Satchel", str(exc), parent=window)
-                return
-            if not plan.changes:
-                messagebox.showinfo("Satchel", f'Your addons already match "{profile.name}".', parent=window)
-                return
-            message = (
-                f'Restore "{profile.name}"?\n\n'
-                f"{len(plan.add)} folder(s) will be copied in from the profile and {len(plan.keep)} stay as they are.\n"
-                f"{len(plan.uninstall)} folder(s) the profile doesn't have will be uninstalled: their files are "
-                "kept, and you can reinstall them from the right-click menu.\n"
-                f"{len(plan.remove)} folder(s) the profile replaces with its own copy will move to Satchel's backups."
-            )
-            if messagebox.askyesno("Satchel", message, parent=window):
-                window.destroy()
-                self._restore_profile(profiles, profile)
+
+            def done(plan, error):
+                self._say()
+                if not open_still():
+                    return
+                if error:
+                    messagebox.showerror("Satchel", str(error), parent=window)
+                    return
+                if not plan.changes:
+                    messagebox.showinfo("Satchel", f'Your addons already match "{profile.name}".', parent=window)
+                    return
+                message = (
+                    f'Restore "{profile.name}"?\n\n'
+                    f"{len(plan.add)} folder(s) will be copied in from the profile and {len(plan.keep)} stay as they are.\n"
+                    f"{len(plan.uninstall)} folder(s) the profile doesn't have will be uninstalled: their files are "
+                    "kept, and you can reinstall them from the right-click menu.\n"
+                    f"{len(plan.remove)} folder(s) the profile replaces with its own copy will move to Satchel's backups."
+                )
+                if messagebox.askyesno("Satchel", message, parent=window):
+                    window.destroy()
+                    self._restore_profile(profiles, profile)
+
+            self._run(f'Comparing your addons with "{profile.name}"…', lambda: profiles.plan(profile), done,
+                      log_label=False)
 
         def delete() -> None:
             profile = selected()
-            if profile and messagebox.askyesno("Satchel", f'Delete the profile "{profile.name}"?', parent=window):
-                try:
-                    profiles.delete(profile)
-                except (SatchelError, OSError) as exc:
-                    messagebox.showerror("Satchel", str(exc), parent=window)
-                load()
+            if not profile or not messagebox.askyesno("Satchel", f'Delete the profile "{profile.name}"?', parent=window):
+                return
+
+            def done(_value, error):
+                if error and open_still():
+                    messagebox.showerror("Satchel", str(error), parent=window)
+                if open_still():
+                    load()
+                else:
+                    self._say()
+
+            self._run(f'Deleting profile "{profile.name}"…', lambda: profiles.delete(profile), done)
 
         ttk.Button(buttons, text="Close", command=window.destroy).pack(side="right")
         delete_button = ttk.Button(buttons, text="Delete", command=delete)
@@ -757,7 +906,7 @@ class App(ttk.Frame):
             else:
                 self.refresh(f'Saved profile "{profile.name}" with {profile.addon_count} addons.')
 
-        self._run(f'Saving profile "{name.strip()}"…', lambda: profiles.save(name), done)
+        self._run(f'Saving profile "{name.strip()}"…', lambda: profiles.save(name, self._report), done)
 
     def _restore_profile(self, profiles: Profiles, profile: Profile) -> None:
         def done(plan, error):
@@ -766,23 +915,25 @@ class App(ttk.Frame):
                 return
             text = (f'Restored "{profile.name}": {len(plan.add)} folder(s) copied in, '
                     f"{len(plan.uninstall)} uninstalled (files kept), {len(plan.remove)} replaced.")
-            if wow.is_game_running():
+            if self.game_running:
                 text += " Restart the game to load them (/reload doesn't pick up added or removed folders)."
             self.refresh(text)
 
-        self._run(f'Restoring profile "{profile.name}"…', lambda: profiles.restore(profile), done)
+        self._run(f'Restoring profile "{profile.name}"…', lambda: profiles.restore(profile, self._report), done,
+                  check_game=True)
 
     def _install_items(self, items: list[CatalogItem]) -> None:
         store, clients = self.store, self.clients
 
         def work():
             finished, failures = [], []
-            for item in items:
+            for number, item in enumerate(items, 1):
                 try:
                     install_release(store, clients[item.source].latest(item.repo))
                     finished.append(item.name)
                 except SatchelError as exc:
                     failures.append(f"{item.name}: {exc}")
+                self._report(number, len(items))
             return finished, failures
 
         def done(result, error):
@@ -795,7 +946,7 @@ class App(ttk.Frame):
                 message += " Failed: " + "; ".join(failures)
             self.refresh(self._finished_message(message))
 
-        self._run(f"Installing {len(items)} addon{'' if len(items) == 1 else 's'}…", work, done)
+        self._run(f"Installing {len(items)} addon{'' if len(items) == 1 else 's'}…", work, done, check_game=True)
 
     def _install_addon(self, source: str, repo: str, allow_unverified: bool) -> None:
         store, client = self.store, self.clients[source]
@@ -813,7 +964,7 @@ class App(ttk.Frame):
             else:
                 self.refresh(self._finished_message(f"Installed {entry.name} {entry.version}."))
 
-        self._run(f"Installing {SOURCE_TEXT[source]} addon {repo}…", work, done)
+        self._run(f"Installing {SOURCE_TEXT[source]} addon {repo}…", work, done, check_game=True)
 
     def import_zip(self) -> None:
         chosen = filedialog.askopenfilename(title="Choose an addon ZIP", filetypes=[("ZIP files", "*.zip")])
@@ -833,13 +984,14 @@ class App(ttk.Frame):
             else:
                 self.refresh(self._finished_message(f"Installed {entry.name}."))
 
-        self._run(f"Importing {path.name}…", lambda: import_local_zip(store, path, allow_unverified), done)
+        self._run(f"Importing {path.name}…", lambda: import_local_zip(store, path, allow_unverified), done,
+                  check_game=True)
 
     def check_updates(self) -> None:
         store, clients = self.store, self.clients
 
         def work():
-            return find_updates(store, clients)
+            return find_updates(store, clients, self._report)
 
         def done(result, error):
             if error:
@@ -859,7 +1011,7 @@ class App(ttk.Frame):
         pending = dict(self.updates)
 
         def work():
-            return apply_updates(store, pending)
+            return apply_updates(store, pending, self._report)
 
         def done(result, error):
             if error:
@@ -873,7 +1025,7 @@ class App(ttk.Frame):
                 message += " Failed: " + "; ".join(failures.values())
             self.refresh(self._finished_message(message))
 
-        self._run("Updating addons…", work, done)
+        self._run("Updating addons…", work, done, check_game=True)
 
     # Auto-update ----------------------------------------------------------------
 
@@ -931,14 +1083,15 @@ class App(ttk.Frame):
         self._auto_job = None
         if not self.auto_update.get():
             return
-        if self.store is None:
-            self._schedule_auto_update(AUTO_UPDATE_EVERY_MS)
-            return
+        # Busy comes first: at startup Satchel may still be looking for the game folder.
         if self.busy:
             if waiting:
                 self._schedule_auto_update(AUTO_UPDATE_GAME_POLL_MS, waiting=True)
             else:
                 self._schedule_auto_update(AUTO_UPDATE_RETRY_MS)
+            return
+        if self.store is None:
+            self._schedule_auto_update(AUTO_UPDATE_EVERY_MS)
             return
         store, clients = self.store, self.clients
         found, found_errors = dict(self.updates), dict(self.update_errors)
@@ -947,10 +1100,10 @@ class App(ttk.Frame):
             if waiting:
                 updates, errors = still_pending(store, found), found_errors
             else:
-                updates, errors = find_updates(store, clients)
+                updates, errors = find_updates(store, clients, self._report)
             if updates and wow.is_game_running():
                 return updates, errors, None, {}  # None: installing waits for the game to close
-            finished, failures = apply_updates(store, updates)
+            finished, failures = apply_updates(store, updates, self._report)
             return updates, errors, finished, failures
 
         def done(result, error):
@@ -994,15 +1147,14 @@ class App(ttk.Frame):
             self.refresh(f"{message} Next check at {next_check}.")
 
         label = "Auto-update: the game has closed, installing updates…" if waiting else "Auto-update: checking for updates…"
-        self._run(label, work, done)
+        self._run(label, work, done, check_game=True)
 
     # Satchel's own updates -------------------------------------------------------
 
     def _say(self, message: str | None = None) -> None:
-        if self.store is not None:
-            self.refresh(message)
-        else:
-            self.status_label.configure(text=message or "Choose your _forever_ folder to get started.")
+        """Shows `message`, or the usual summary, without rereading AddOns."""
+        self.status_label.configure(text=message or self._summary())
+        self._sync_buttons()
 
     def _check_self_update(self) -> None:
         """Once per launch: offers the latest Satchel release if it's newer than this one."""
@@ -1065,12 +1217,13 @@ class App(ttk.Frame):
 
         def work():
             failures = []
-            for row in rows:
+            for number, row in enumerate(rows, 1):
                 try:
                     action(row)
                 except (SatchelError, OSError) as exc:
                     log.warning("%s %s [%s] failed: %s", verb, row.name, row.id, exc)
                     failures.append(str(exc))
+                self._report(number, len(rows))
             return failures
 
         def done(failures, error):
@@ -1087,7 +1240,7 @@ class App(ttk.Frame):
             self.refresh(self._finished_message(message))
 
         log.info("%s chosen from the right-click menu for: %s", verb, ", ".join(row.name for row in rows))
-        self._run(f"{verb} {len(rows)} addon{'' if len(rows) == 1 else 's'}…", work, done)
+        self._run(f"{verb} {len(rows)} addon{'' if len(rows) == 1 else 's'}…", work, done, check_game=True)
 
     def forget_selected(self) -> None:
         rows = [row for row in self._selected_rows() if row.managed and row.status != "uninstalled"]
@@ -1101,16 +1254,23 @@ class App(ttk.Frame):
         if not messagebox.askyesno("Satchel", prompt):
             return
         store = self.store
-        try:
-            for row in rows:
+
+        def work():
+            for number, row in enumerate(rows, 1):
                 store.forget(row)
+                self._report(number, len(rows))
+
+        def done(_value, error):
+            for row in rows:
                 self.updates.pop(row.id, None)
                 self.update_errors.pop(row.id, None)
-        except (SatchelError, OSError) as exc:
-            log.warning("Remove from List failed: %s", exc)
-            self._show_error(exc)
-            return
-        self.refresh(f"Removed {len(rows)} addon{'' if len(rows) == 1 else 's'} from the list; the files are still in AddOns.")
+            if error:
+                self._show_error(error)
+                return
+            self.refresh(f"Removed {len(rows)} addon{'' if len(rows) == 1 else 's'} from the list; "
+                         "the files are still in AddOns.")
+
+        self._run(f"Removing {len(rows)} addon{'' if len(rows) == 1 else 's'} from the list…", work, done)
 
     def remove_selected(self) -> None:
         rows = [row for row in self._selected_rows() if row.status != "missing"]
@@ -1134,10 +1294,11 @@ class App(ttk.Frame):
                 self.refresh(self._finished_message(f"Removed {len(rows)} addon{'' if len(rows) == 1 else 's'}."))
 
         def work():
-            for row in rows:
+            for number, row in enumerate(rows, 1):
                 store.remove(row)
+                self._report(number, len(rows))
 
-        self._run("Removing addons…", work, done)
+        self._run("Removing addons…", work, done, check_game=True)
 
 
 def _installed(row: Row) -> bool:
@@ -1164,8 +1325,7 @@ def main(forever_dir: Path | None = None) -> None:
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Satchel.AddonManager")
     activity.setup()
     selfupdate.clean_up()
-    log.info("Satchel %s started%s", __version__, " (the game is running)" if wow.is_game_running() else "")
-    root = tk.Tk()
+    root = tk.Tk()  # The "started" log line comes from App's first background job.
     apply_icon(root)
 
     def report(kind, value, trace):
