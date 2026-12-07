@@ -164,6 +164,8 @@ class App(ttk.Frame):
         self.auto_update = tk.BooleanVar(value=load_config().get("auto_update") is True)
         activity.auto_update = self.auto_update.get()
         self._auto_job: str | None = None
+        self.closed = False  # the window is gone, so none of its widgets can be used
+        self.bind("<Destroy>", self._on_destroy)
 
         root.title("Satchel")
         root.geometry("1000x560")
@@ -486,9 +488,12 @@ class App(ttk.Frame):
         """Progress from the running job (called on the background thread)."""
         self.results.put(("progress", done, total))
 
+    def _on_destroy(self, _event) -> None:
+        self.closed = True
+
     def _poll(self) -> None:
         try:
-            while True:
+            while not self.closed:
                 message = self.results.get_nowait()
                 if message[0] == "start":
                     self.status_label.configure(text=message[1])
@@ -503,12 +508,17 @@ class App(ttk.Frame):
                     try:
                         done(value, error)
                     finally:
-                        if not self.busy:
-                            self._hide_progress()
-                        self._sync_buttons()
+                        # `done` closes the window when Satchel restarts to update itself.
+                        if not self.closed:
+                            if not self.busy:
+                                self._hide_progress()
+                            self._sync_buttons()
         except queue.Empty:
             pass
-        self.root.after(POLL_MS, self._poll)
+        finally:
+            # Also after an error in `done`, or later jobs would never finish.
+            if not self.closed:
+                self.root.after(POLL_MS, self._poll)
 
     def _show_progress(self) -> None:
         """A moving bar for the job that just started, until it reports how far along it is."""
