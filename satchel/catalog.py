@@ -104,6 +104,7 @@ CATALOG = (
     CatalogItem("Recipe Master", PROFESSIONS, "github", "BrenoLudgero/Recipe_Master", "Recipe tracker"),
     CatalogItem("DisenchantBuddy", PROFESSIONS, "github", "BreakBB/DisenchantBuddy", "Shows disenchant results"),
     CatalogItem("BagSync", PROFESSIONS, "github", "Xruptor/BagSync", "Items across your characters"),
+    CatalogItem("Assay", PROFESSIONS, "github", "NatAvo/Assay", "What an item does to your stats; replaces RatingBuster"),
     CatalogItem("RatingBuster", PROFESSIONS, "github", "raethkcj/RatingBuster", "Stat comparisons in tooltips"),
     # Social
     CatalogItem("Prat 3.0", SOCIAL, "wowinterface", "10783", "Chat enhancements"),
