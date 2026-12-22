@@ -17,7 +17,7 @@ Satchel has no third-party runtime dependencies. It looks for `World of Warcraft
 ## Add addons
 
 - **Recommended:** pick from addons that have been run on Forever and found working, grouped by category. Click an addon to tick it, or a category to tick everything in it. Tick **Show untested candidates** to also list addons that only declare Forever support; they're for testing (see `probe/README.md`). Satchel doesn't install dependencies, so plugins and skins say which addon they need. One entry is a third-party mirror and is labeled.
-- **Add from GitHub:** enter `owner/name` or paste the repository URL. Satchel installs the release's Forever build and can update it later.
+- **Add from GitHub:** enter `owner/name` or paste the repository URL. Satchel installs the release's Forever build, or the newest tag if the repository has no releases, and can update it later.
 - **Add from WoWInterface:** paste an addon page's URL or enter its ID. Satchel can update it later. WoWInterface doesn't tag addons for Forever, so Satchel checks the package's TOC files and asks first if nothing declares support.
 - **Import ZIP:** use this for an addon ZIP you downloaded yourself. To update it, import the newer ZIP.
 
@@ -56,6 +56,8 @@ For GitHub releases, Satchel looks for a build in this order:
 1. A build listed with the `forever` flavor in the release's `release.json`
 2. A ZIP with `forever` or `camelot` in its name
 3. A single ZIP with no other game flavor in its name, if the release has no `release.json` build list
+
+A repository with no releases, whose author publishes builds elsewhere, is installed from the source code of its highest version tag, such as `v1.10.0`. Satchel puts the files at the top of the repository in a folder named after the TOC, or keeps the addon folders of a repository that has several. It leaves out files and folders whose names start with a dot, such as `.github`. Updates follow new tags.
 
 Before installing from any source, Satchel checks the TOC files in the ZIP. The addon list shows the result in the **Forever** column:
 
