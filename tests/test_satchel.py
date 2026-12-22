@@ -414,7 +414,7 @@ def fake_github(monkeypatch, client, private):
              "url": "https://api.github.com/repos/o/p/releases/assets/7",
              "browser_download_url": "https://github.com/o/p/releases/download/v1/Eloquence-Private-v1-forever.zip"}
 
-    def api(path):
+    def api(path, missing_ok=False):
         if path == "/repos/o/p":
             return {"private": private}
         return {"tag_name": "v1", "assets": [asset]}
@@ -631,3 +631,62 @@ def test_catalog_entries_are_valid():
             assert github.parse_repo(item.repo) == item.repo
         else:
             assert item.source == "wowinterface" and wowinterface.parse_id(item.repo) == item.repo
+
+# Repositories without releases ------------------------------------------------
+
+
+def test_source_code_zip_becomes_an_addon_named_after_its_toc(tmp_path, store):
+    source = make_zip(tmp_path / "src.zip", {
+        "o-Repo-abc123/Writs.toc": toc(title="Writs"),
+        "o-Repo-abc123/Writs_Vanilla.toc": toc(interface="11507"),
+        "o-Repo-abc123/code.lua": "-- code",
+        "o-Repo-abc123/Data/a.lua": "-- data",
+        "o-Repo-abc123/.github/workflows/release.yml": "x",
+        "o-Repo-abc123/.gitignore": "x",
+    })
+    store_module.repackage_source(source, tmp_path / "addon.zip")
+    with zipfile.ZipFile(tmp_path / "addon.zip") as archive:
+        assert sorted(archive.namelist()) == ["Writs/Data/a.lua", "Writs/Writs.toc", "Writs/Writs_Vanilla.toc", "Writs/code.lua"]
+    entry = store.install_zip(tmp_path / "addon.zip", id="github:o/repo", name="Writs", source="github", version="v1", repo="o/Repo")
+    assert entry.folders == ["Writs"]
+
+
+def test_source_code_zip_of_addon_folders_keeps_their_names(tmp_path):
+    source = make_zip(tmp_path / "src.zip", {
+        "o-Pack-abc/README.md": "x",
+        "o-Pack-abc/One/One.toc": toc(),
+        "o-Pack-abc/Two/Two.toc": toc(),
+    })
+    store_module.repackage_source(source, tmp_path / "addon.zip")
+    with zipfile.ZipFile(tmp_path / "addon.zip") as archive:
+        assert sorted(archive.namelist()) == ["One/One.toc", "Two/Two.toc"]
+
+
+def test_source_code_zip_with_unrelated_tocs_is_refused(tmp_path):
+    source = make_zip(tmp_path / "src.zip", {"o-p-a/One.toc": toc(), "o-p-a/Two.toc": toc()})
+    with pytest.raises(SatchelError, match="one addon name"):
+        store_module.repackage_source(source, tmp_path / "addon.zip")
+
+
+def test_repository_without_releases_uses_its_highest_tag(monkeypatch):
+    client = github.GitHub()
+
+    def api(path, missing_ok=False):
+        if path.endswith("/releases/latest"):
+            return None
+        if "/tags" in path:
+            return [{"name": "v1.9.2"}, {"name": "v1.10.0"}, {"name": "v1.2.0"}]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(client, "_api", api)
+    release = client.latest("o/Writs")
+    assert release.tag == "v1.10.0" and release.source_code
+    assert release.url == "https://codeload.github.com/o/Writs/zip/refs/tags/v1.10.0"
+    assert release.asset_name == "Writs-v1.10.0-source.zip" and release.token == ""
+
+
+def test_repository_without_releases_or_tags_says_so(monkeypatch):
+    client = github.GitHub()
+    monkeypatch.setattr(client, "_api", lambda path, missing_ok=False: None if missing_ok else {})
+    with pytest.raises(SatchelError, match="no published release or tag"):
+        client.latest("o/p")
