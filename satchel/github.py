@@ -1,4 +1,4 @@
-"""Finds Forever builds in GitHub Releases."""
+"""Finds Forever builds in GitHub Releases, or the newest tag of a repository without releases."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from satchel.download import TIMEOUT, USER_AGENT, Release, open_url
 from satchel.store import SatchelError
@@ -61,6 +61,11 @@ def select_asset(assets: list[dict], release_json: dict | None) -> dict | None:
     return None
 
 
+def _version_key(tag: str) -> list[int]:
+    """Orders tags like v1.10.0 after v1.9.2."""
+    return [int(number) for number in re.findall(r"\d+", tag)]
+
+
 def gh_token() -> str | None:
     """The token of the GitHub CLI login (`gh auth login`), if there is one."""
     gh = shutil.which("gh") or r"C:\Program Files\GitHub CLI\gh.exe"
@@ -97,16 +102,22 @@ class GitHub:
             headers["Authorization"] = f"Bearer {self.token}"
         return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=TIMEOUT)
 
-    def _api(self, path: str) -> dict:
+    def _missing(self) -> SatchelError:
+        hint = "" if self.token else (
+            " If it's a private repository, log in with `gh auth login` "
+            "or set GITHUB_TOKEN, then restart Satchel.")
+        return SatchelError("GitHub has no published release or tag for that repository." + hint)
+
+    def _api(self, path: str, missing_ok: bool = False):
+        """The API's answer, or None for a 404 when missing_ok is set."""
         try:
             with self._open(f"{API}{path}") as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                hint = "" if self.token else (
-                    " If it's a private repository, log in with `gh auth login` "
-                    "or set GITHUB_TOKEN, then restart Satchel.")
-                raise SatchelError("GitHub has no published release for that repository." + hint) from exc
+                if missing_ok:
+                    return None
+                raise self._missing() from exc
             if exc.code in (403, 429):
                 raise SatchelError(
                     "GitHub's hourly limit was reached. Try again later, or set GITHUB_TOKEN "
@@ -117,7 +128,9 @@ class GitHub:
             raise SatchelError(f"Could not reach GitHub: {exc}") from exc
 
     def latest(self, repo: str) -> Release:
-        data = self._api(f"/repos/{repo}/releases/latest")
+        data = self._api(f"/repos/{repo}/releases/latest", missing_ok=True)
+        if data is None:
+            return self._latest_tag(repo)
         tag = data["tag_name"]
         assets = data.get("assets", [])
         # A private repository's files can only be fetched through the API, with the
@@ -133,6 +146,20 @@ class GitHub:
             names = ", ".join(item["name"] for item in assets) or "no files"
             raise SatchelError(f"{repo} {tag} has no Forever build. Release files: {names}")
         return self._release(repo, tag, asset, private)
+
+    def _latest_tag(self, repo: str) -> Release:
+        """The source code at the highest version tag, for repositories that tag versions
+        but publish their builds somewhere else."""
+        tags = self._api(f"/repos/{repo}/tags?per_page=100", missing_ok=True)
+        if not tags:
+            raise self._missing()
+        tag = max(tags, key=lambda item: _version_key(item["name"]))["name"]
+        name = f"{repo.split('/')[1]}-{tag}-source.zip"
+        if self._is_private(repo):
+            return Release(SOURCE, repo, tag, name, f"{API}/repos/{repo}/zipball/{quote(tag)}",
+                           token=self.token or "", source_code=True)
+        return Release(SOURCE, repo, tag, name, f"https://codeload.github.com/{repo}/zip/refs/tags/{quote(tag)}",
+                       source_code=True)
 
     def latest_file(self, repo: str, name: str) -> Release:
         """The file called `name` in the repository's latest release."""

@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from satchel import __version__
-from satchel.store import Entry, SatchelError, Store, inspect_zip, make_work_dir
+from satchel.store import Entry, SatchelError, Store, inspect_zip, make_work_dir, repackage_source
 
 USER_AGENT = f"Satchel/{__version__}"
 TIMEOUT = 60
@@ -26,6 +26,8 @@ class Release:
     url: str
     digest: str = ""  # "sha256:<hex>", "md5:<hex>", or empty if the source gives none
     title: str = ""
+    # The repository's source code at a tag, for repositories without releases
+    source_code: bool = False
     # GitHub token for a release that must be fetched through the API (private
     # repositories). Never shown, compared or saved; see open_url.
     token: str = field(default="", repr=False, compare=False)
@@ -86,6 +88,9 @@ def install_release(store: Store, release: Release, allow_unverified: bool = Fal
     try:
         zip_path = workspace / "package.zip"
         download_release(release, zip_path)
+        if release.source_code:
+            source, zip_path = zip_path, workspace / "addon.zip"
+            repackage_source(source, zip_path)
         folders = inspect_zip(zip_path, store.install.interface)
         primary = min(folders, key=lambda folder: (len(folder), folder.lower()))
         return store.install_zip(

@@ -125,6 +125,48 @@ def inspect_zip(zip_path: Path, client_interface: int) -> dict[str, wow.FolderIn
     }
 
 
+def repackage_source(source: Path, destination: Path) -> None:
+    """Turns a GitHub source-code ZIP into an addon ZIP.
+
+    GitHub puts every file in one "owner-repo-commit" folder. An addon at the top of the
+    repository goes in a folder named after its TOC instead. A repository of addon folders
+    keeps their names, and loose files at its top are left out. Files and folders whose
+    names start with "." (.github, .gitignore) are never included.
+    """
+    try:
+        with zipfile.ZipFile(source) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_ENTRIES:
+                raise SatchelError("The ZIP contains too many files.")
+            if sum(info.file_size for info in infos) > MAX_UNPACKED_BYTES:
+                raise SatchelError("The ZIP is too large when unpacked.")
+            files = []
+            for info in infos:
+                parts = _safe_parts(info.filename)
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise SatchelError(f"The ZIP contains a symbolic link: {info.filename}")
+                if not info.is_dir() and len(parts) > 1:
+                    files.append((parts[1:], info))
+            tocs = [parts[0] for parts, _ in files if len(parts) == 1 and parts[0].lower().endswith(".toc")]
+            prefix = (_addon_name(tocs),) if tocs else ()
+            with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as output:
+                for parts, info in files:
+                    if any(part.startswith(".") for part in parts) or (not prefix and len(parts) == 1):
+                        continue
+                    with archive.open(info) as reader, output.open("/".join(prefix + parts), "w") as writer:
+                        shutil.copyfileobj(reader, writer, 1024 * 1024)
+    except zipfile.BadZipFile as exc:
+        raise SatchelError(f"{source.name} is not a valid ZIP file.") from exc
+
+
+def _addon_name(tocs: list[str]) -> str:
+    """The folder name the game would load all of these TOC files from."""
+    for stem in sorted((toc[:-4] for toc in tocs), key=len):
+        if all(wow.toc_suffix(stem, toc) is not None for toc in tocs):
+            return stem
+    raise SatchelError(f"The TOC files at the top of the repository don't share one addon name: {', '.join(tocs)}")
+
+
 def _extract(zip_path: Path, destination: Path, folders: set[str]) -> None:
     written = 0
     root = destination.resolve()
